@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -135,6 +135,53 @@ test('project discovery caches unchanged metadata, exposes no unrelated state, a
     assert.throws(() => f.source.list(), (e: unknown) => e instanceof BoardError && e.code === 'CODEX_PROJECTS_UNAVAILABLE');
     assert.equal(readFileSync(file, 'utf8'), '{invalid');
   } finally { f.cleanup(); }
+});
+
+test('desktop SQLite supersedes cached JSON, including changes committed only in the WAL', () => {
+  const f = fixture();
+  const file = join(f.home, '.codex-global-state.sqlite');
+  let db: DatabaseSync | undefined;
+  try {
+    assert.deepEqual(f.source.list(), f.native);
+    db = new DatabaseSync(file);
+    db.exec(`CREATE TABLE settings(scope TEXT, key TEXT, value TEXT, PRIMARY KEY(scope,key)) WITHOUT ROWID;
+      INSERT INTO settings VALUES('other','local-projects','{}'), ('global','unrelated',zeroblob(16777216));
+      PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;`);
+    const write = db.prepare("INSERT OR REPLACE INTO settings VALUES('global','local-projects',?)");
+    const second = nativeProject('New project', join(f.root, 'second'));
+    const first = { ...f.native[0], rootPaths: [...f.native[0].rootPaths, second.rootPaths[0]] };
+    write.run(JSON.stringify({ first, second, mirror: { id: 'g-p-cloud' } }));
+    const current = f.source.list();
+    assert.deepEqual(current, [first, second]);
+    const revision = invoke(f.store, 'get_board_revision', {}).revision;
+    const before = statSync(file);
+    db.exec("INSERT INTO settings VALUES('global','other','private')");
+    assert.equal(f.source.list(), current);
+    assert.equal(invoke(f.store, 'get_board_revision', {}).revision, revision);
+    write.run(JSON.stringify({ first: { ...first, name: 'Renamed' } }));
+    assert.equal(statSync(file).mtimeMs, before.mtimeMs);
+    assert.notEqual(invoke(f.store, 'get_board_revision', {}).revision, revision);
+    assert.deepEqual(f.source.list(), [{ ...first, name: 'Renamed' }]);
+    write.run('{}');
+    assert.deepEqual(f.source.list(), []);
+  } finally { db?.close(); f.cleanup(); }
+});
+
+test('an unavailable SQLite catalogue never revives stale JSON or loses saved tasks', () => {
+  const f = fixture();
+  const projectId = f.native[0].id;
+  const { task } = invoke(f.store, 'create_task', { projectId, title: 'Keep me', operationId: randomUUID() });
+  const db = new DatabaseSync(join(f.home, '.codex-global-state.sqlite'));
+  try {
+    const unavailable = () => assert.throws(() => invoke(f.store, 'list_projects', {}),
+      (e: unknown) => e instanceof BoardError && e.code === 'CODEX_PROJECTS_UNAVAILABLE');
+    db.exec('CREATE TABLE settings(scope TEXT, key TEXT, value TEXT)');
+    unavailable();
+    db.exec("INSERT INTO settings VALUES('global','local-projects','{broken')");
+    unavailable();
+    db.prepare('UPDATE settings SET value=?').run(JSON.stringify({ [projectId]: f.native[0] }));
+    assert.equal(invoke(f.store, 'get_task', { projectId, taskId: task.id }).task.title, 'Keep me');
+  } finally { db.close(); f.cleanup(); }
 });
 
 test('missing or empty desktop registries do not adopt unrelated Codex database IDs', () => {

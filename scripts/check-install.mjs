@@ -1,4 +1,5 @@
 import { mkdtempSync, rmSync, readFileSync, readdirSync, mkdirSync, writeFileSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join, dirname, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -53,6 +54,13 @@ try {
   const task = await client.callTool({ name: 'create_task', arguments: { projectId, title: 'Survive a plugin update', operationId: 'bf6d345e-e92e-4b02-a22e-4f6f201fd3dc' } });
   const taskId = task.structuredContent.task.id;
   await client.close(); client = undefined;
+  // Simulate a desktop upgrade that leaves the old JSON file in place.
+  const registry = new DatabaseSync(join(configDirectory, '.codex-global-state.sqlite'));
+  try {
+    registry.exec('CREATE TABLE settings(scope TEXT, key TEXT, value TEXT, PRIMARY KEY(scope,key))');
+    registry.prepare("INSERT INTO settings VALUES('global','local-projects',?)")
+      .run(JSON.stringify({ [nativeId]: { ...native, name: 'Updated in SQLite' } }));
+  } finally { registry.close(); }
   console.log(run(process.execPath, [installer]).split('\n')[0]);
   assert.equal(readFileSync(sentinel, 'utf8'), 'Task data stays outside the plugin cache.');
   client = new Client({ name: 'update-package-check', version: '1.0' });
@@ -64,6 +72,7 @@ try {
   assert.ok(cachedUi.contents[0].text.includes('board-overview'));
   const projects = await client.callTool({ name: 'list_projects', arguments: {} });
   assert.equal(projects.structuredContent.projects[0].id, nativeId);
+  assert.equal(projects.structuredContent.projects[0].name, 'Updated in SQLite');
   assert.equal((await client.listTools()).tools.some(tool => tool.name === 'create_project'), false);
   const restored = await client.callTool({ name: 'get_task', arguments: { projectId, taskId } });
   assert.equal(restored.structuredContent.task.title, 'Survive a plugin update');
