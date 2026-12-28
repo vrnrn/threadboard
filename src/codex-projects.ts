@@ -1,7 +1,10 @@
 import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, isAbsolute, join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { BoardError, type NativeProject } from './types.js';
+
+const maxRegistryBytes = 16 * 1024 * 1024;
 
 export interface ProjectSource { list(): readonly NativeProject[]; }
 export function canonicalRoot(path: string): string {
@@ -18,7 +21,7 @@ export class CodexProjects implements ProjectSource {
     if (!isAbsolute(directory)) throw new BoardError('INVALID_DIRECTORY', 'The Codex data directory must be an absolute path.');
   }
   private fileSignature(file: string): string {
-    try { const s = statSync(file); return `${file}:${s.ino}:${s.mtimeMs}:${s.size}`; }
+    try { const s = statSync(file, { bigint: true }); return `${file}:${s.ino}:${s.mtimeNs}:${s.size}`; }
     catch (error: any) { if (error.code === 'ENOENT') return ''; throw error; }
   }
   private records(values: unknown): NativeProject[] {
@@ -46,11 +49,27 @@ export class CodexProjects implements ProjectSource {
   }
   list(): readonly NativeProject[] {
     try {
+      const sqliteFile = join(this.directory, '.codex-global-state.sqlite');
+      const database = this.fileSignature(sqliteFile);
+      if (database) {
+        // Codex can commit changes to the WAL without touching the main file.
+        const signature = database + '|' + this.fileSignature(sqliteFile + '-wal');
+        if (this.signature === signature) return this.cached;
+        const db = new DatabaseSync(sqliteFile, { readOnly: true });
+        try {
+          // Bound the setting, not the entire desktop database. Never fall back
+          // to a stale JSON snapshot when the current registry is unreadable.
+          const row = db.prepare(`SELECT value FROM settings
+            WHERE scope='global' AND key='local-projects' AND length(CAST(value AS BLOB)) <= ?`).get(maxRegistryBytes);
+          if (typeof row?.value !== 'string') throw new Error('Invalid desktop project setting');
+          return this.remember(this.records(JSON.parse(row.value)), signature);
+        } finally { db.close(); }
+      }
       const desktopFile = join(this.directory, '.codex-global-state.json');
       const desktopSignature = this.fileSignature(desktopFile);
       if (!desktopSignature) return this.remember([], '');
       if (this.signature === desktopSignature) return this.cached;
-      if (statSync(desktopFile).size > 16 * 1024 * 1024) throw new Error('Project registry is too large');
+      if (statSync(desktopFile).size > maxRegistryBytes) throw new Error('Project registry is too large');
       const state = JSON.parse(readFileSync(desktopFile, 'utf8'));
       if (!state || !Object.hasOwn(state, 'local-projects')) throw new Error('Unrecognised project registry');
       // An empty registry is authoritative. Database project IDs can differ
